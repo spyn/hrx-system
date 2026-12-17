@@ -417,6 +417,7 @@ static int iree_hal_amd_gpu_completion_main(void* user_data) {
   iree_hal_amd_gpu_completion_t* completion = user_data;
   const iree_hal_amd_gpu_context_t* context = completion->context;
   iree_time_t spin_deadline = IREE_TIME_INFINITE_PAST;
+  iree_time_t fast_spin_deadline = IREE_TIME_INFINITE_PAST;
   // Continue after the last copy source so a busy download cannot monopolize
   // the worker. Source replacement may shrink the table; drain wraps the index.
   iree_host_size_t first_source = 0;
@@ -460,6 +461,15 @@ static int iree_hal_amd_gpu_completion_main(void* user_data) {
         spin_deadline = completion->spin_ns < IREE_TIME_INFINITE_FUTURE - now
                             ? now + completion->spin_ns
                             : IREE_TIME_INFINITE_FUTURE;
+        if (completion->fast_spin_ns > 0 &&
+            completion->fast_spin_ns < completion->spin_ns) {
+          fast_spin_deadline =
+              completion->fast_spin_ns < IREE_TIME_INFINITE_FUTURE - now
+                  ? now + completion->fast_spin_ns
+                  : IREE_TIME_INFINITE_FUTURE;
+        } else {
+          fast_spin_deadline = spin_deadline;
+        }
       }
       iree_hal_amd_gpu_completion_clear_hints(completion);
       iree_slim_mutex_unlock(&completion->drain_mutex);
@@ -467,7 +477,7 @@ static int iree_hal_amd_gpu_completion_main(void* user_data) {
     }
     const bool observe =
         wait_summary.has_pending && !wait_summary.has_event_only_pending &&
-        completion->spin_ns && iree_time_now() < spin_deadline &&
+        completion->spin_ns && iree_time_now() < fast_spin_deadline &&
         iree_hal_amd_gpu_completion_begin_observation(completion);
     if (!observe) {
       iree_hal_amd_gpu_completion_clear_hints(completion);
@@ -481,7 +491,7 @@ static int iree_hal_amd_gpu_completion_main(void* user_data) {
     iree_slim_mutex_unlock(&completion->drain_mutex);
     if (observe) {
       const bool changed = iree_hal_amd_gpu_completion_observe(
-          completion, spin_deadline, wake_epoch, has_callouts);
+          completion, fast_spin_deadline, wake_epoch, has_callouts);
       const bool callout_returned =
           iree_hal_amd_gpu_completion_end_observation(completion, has_callouts);
       if (changed || callout_returned) {
@@ -497,10 +507,14 @@ static int iree_hal_amd_gpu_completion_main(void* user_data) {
     amdf_status_t status = AMDF_STATUS_OK;
     iree_status_t host_wait_status = iree_ok_status();
     const iree_timeout_t wait_timeout =
-        wait_summary.has_pending
-            ? iree_make_timeout_ms(
-                  IREE_HAL_AMD_GPU_COMPLETION_RECHECK_MILLISECONDS)
-            : iree_infinite_timeout();
+        !wait_summary.has_pending
+            ? iree_infinite_timeout()
+            : (!wait_summary.has_event_only_pending &&
+               completion->recheck_ns > 0 && completion->spin_ns &&
+               iree_time_now() < spin_deadline)
+                  ? iree_make_timeout_ns(completion->recheck_ns)
+                  : iree_make_timeout_ms(
+                        IREE_HAL_AMD_GPU_COMPLETION_RECHECK_MILLISECONDS);
     bool recheck = false;
     if (context->event) {
       status = context->gpu->event_wait(
@@ -565,15 +579,18 @@ static int iree_hal_amd_gpu_completion_main(void* user_data) {
   return 0;
 }
 
-iree_status_t iree_hal_amd_gpu_completion_initialize(
+iree_status_t iree_hal_amd_gpu_completion_initialize_adaptive(
     iree_hal_amd_gpu_context_t* context, iree_host_size_t source_count,
     iree_hal_amd_gpu_completion_source_t* sources, iree_duration_t spin_ns,
+    iree_duration_t fast_spin_ns, iree_duration_t recheck_ns,
     iree_thread_affinity_t affinity, iree_allocator_t host_allocator,
     iree_hal_amd_gpu_completion_t* out_completion) {
   IREE_TRACE_ZONE_BEGIN(z0);
   memset(out_completion, 0, sizeof(*out_completion));
   out_completion->context = context;
   out_completion->spin_ns = spin_ns;
+  out_completion->fast_spin_ns = fast_spin_ns;
+  out_completion->recheck_ns = recheck_ns;
   iree_slim_mutex_initialize(&out_completion->drain_mutex);
   iree_notification_initialize(&out_completion->callout_joined);
   iree_hal_amd_gpu_completion_set_sources(out_completion, source_count,
@@ -596,6 +613,16 @@ iree_status_t iree_hal_amd_gpu_completion_initialize(
   iree_thread_resume(out_completion->thread);
   IREE_TRACE_ZONE_END(z0);
   return iree_ok_status();
+}
+
+iree_status_t iree_hal_amd_gpu_completion_initialize(
+    iree_hal_amd_gpu_context_t* context, iree_host_size_t source_count,
+    iree_hal_amd_gpu_completion_source_t* sources, iree_duration_t spin_ns,
+    iree_thread_affinity_t affinity, iree_allocator_t host_allocator,
+    iree_hal_amd_gpu_completion_t* out_completion) {
+  return iree_hal_amd_gpu_completion_initialize_adaptive(
+      context, source_count, sources, spin_ns, 0, 0, affinity, host_allocator,
+      out_completion);
 }
 
 void iree_hal_amd_gpu_completion_set_sources(

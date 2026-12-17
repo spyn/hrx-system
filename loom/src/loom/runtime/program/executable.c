@@ -388,6 +388,104 @@ void loom_runtime_executable_cache_load(
   }
 }
 
+iree_status_t loom_runtime_executable_cache_load_external(
+    loom_runtime_executable_cache_t* cache, iree_const_byte_span_t data,
+    iree_string_view_t export_name,
+    loom_runtime_executable_t** out_executable) {
+  *out_executable = NULL;
+  iree_byte_span_t owned = iree_byte_span_empty();
+  IREE_RETURN_IF_ERROR(iree_allocator_clone(cache->host_allocator, data,
+                                            (void**)&owned.data));
+  owned.data_length = data.data_length;
+  iree_byte_sequence_t* storage = NULL;
+  iree_status_t status = iree_byte_sequence_create_from_span_move(
+      &owned, cache->host_allocator, &storage);
+  iree_allocator_free(cache->host_allocator, owned.data);
+  IREE_RETURN_IF_ERROR(status);
+
+  iree_const_byte_span_t span = iree_const_byte_span_empty();
+  const bool contiguous =
+      iree_byte_sequence_try_get_contiguous_span(storage, &span);
+  IREE_ASSERT(contiguous);
+  (void)contiguous;
+
+  iree_slim_mutex_lock(&cache->mutex);
+  bool found = false;
+  iree_host_size_t position =
+      loom_runtime_executable_cache_position(cache, span, &found);
+  loom_runtime_executable_image_t* image =
+      (found && cache->images[position]->handle) ? cache->images[position]
+                                                 : NULL;
+  if (image) {
+    iree_atomic_ref_count_inc(&image->ref_count);
+  }
+  iree_slim_mutex_unlock(&cache->mutex);
+
+  if (!image) {
+    iree_hal_executable_t* handle = NULL;
+    iree_hal_executable_load_params_t params;
+    iree_hal_executable_load_params_initialize(&params);
+    params.executable_data = span;
+    status = iree_hal_executable_load(cache->queue_family, cache->target,
+                                      &params, &handle);
+    if (!iree_status_is_ok(status)) {
+      iree_byte_sequence_release(storage);
+      return status;
+    }
+    iree_slim_mutex_lock(&cache->mutex);
+    position = loom_runtime_executable_cache_position(cache, span, &found);
+    if (!found) {
+      status = loom_runtime_executable_cache_insert(cache, position, storage,
+                                                    span, &image);
+      if (iree_status_is_ok(status)) {
+        image->handle = handle;
+        handle = NULL;
+        iree_atomic_ref_count_inc(&image->ref_count);
+      }
+    } else if (cache->images[position]->handle) {
+      image = cache->images[position];
+      iree_atomic_ref_count_inc(&image->ref_count);
+    } else {
+      status = iree_allocator_malloc(cache->host_allocator, sizeof(*image),
+                                     (void**)&image);
+      if (iree_status_is_ok(status)) {
+        iree_atomic_ref_count_init(&image->ref_count);
+        image->host_allocator = cache->host_allocator;
+        image->storage = storage;
+        iree_byte_sequence_retain(storage);
+        image->data = span;
+        image->handle = handle;
+        handle = NULL;
+      }
+    }
+    iree_slim_mutex_unlock(&cache->mutex);
+    iree_hal_executable_release(handle);
+  }
+  iree_byte_sequence_release(storage);
+  IREE_RETURN_IF_ERROR(status);
+
+  loom_runtime_executable_t* executable = NULL;
+  status = iree_allocator_malloc_struct_array(
+      image->host_allocator, sizeof(*executable), 1,
+      sizeof(*executable->functions), (void**)&executable);
+  if (!iree_status_is_ok(status)) {
+    loom_runtime_executable_image_release(image);
+    return status;
+  }
+  iree_atomic_ref_count_init(&executable->ref_count);
+  executable->artifact = NULL;
+  executable->image = image;
+  executable->function_count = 1;
+  status = iree_hal_executable_lookup_function_by_name(
+      image->handle, export_name, &executable->functions[0]);
+  if (iree_status_is_ok(status)) {
+    *out_executable = executable;
+  } else {
+    loom_runtime_executable_release(executable);
+  }
+  return status;
+}
+
 loom_runtime_executable_cache_storage_t loom_runtime_executable_cache_storage(
     const loom_runtime_executable_cache_t* cache) {
   loom_runtime_executable_cache_storage_t storage = {

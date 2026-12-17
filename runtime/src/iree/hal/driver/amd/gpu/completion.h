@@ -199,6 +199,12 @@ typedef struct iree_hal_amd_gpu_completion_t {
   iree_hal_amd_gpu_completion_source_t* sources;
   // Maximum active observation after progress, in ns; zero parks immediately.
   iree_duration_t spin_ns;
+  // Optional cap on continuous PAUSE spinning per progress epoch, in ns; zero
+  // spins for the full spin_ns window.
+  iree_duration_t fast_spin_ns;
+  // Optional micro-recheck timeout in ns while within spin_ns after fast_spin_ns
+  // expires; zero uses IREE_HAL_AMD_GPU_COMPLETION_RECHECK_MILLISECONDS.
+  iree_duration_t recheck_ns;
   // Private join handle of the device owner. Observers use state for liveness.
   iree_thread_t* thread;
   // Stop/replacement requests and the worker's unlocked source borrow.
@@ -272,6 +278,13 @@ bool iree_hal_amd_gpu_completion_try_drain(
 iree_status_t iree_hal_amd_gpu_completion_initialize(
     iree_hal_amd_gpu_context_t* context, iree_host_size_t source_count,
     iree_hal_amd_gpu_completion_source_t* sources, iree_duration_t spin_ns,
+    iree_thread_affinity_t affinity, iree_allocator_t host_allocator,
+    iree_hal_amd_gpu_completion_t* out_completion);
+
+iree_status_t iree_hal_amd_gpu_completion_initialize_adaptive(
+    iree_hal_amd_gpu_context_t* context, iree_host_size_t source_count,
+    iree_hal_amd_gpu_completion_source_t* sources, iree_duration_t spin_ns,
+    iree_duration_t fast_spin_ns, iree_duration_t recheck_ns,
     iree_thread_affinity_t affinity, iree_allocator_t host_allocator,
     iree_hal_amd_gpu_completion_t* out_completion);
 

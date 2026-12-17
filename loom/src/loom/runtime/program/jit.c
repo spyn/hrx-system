@@ -6,6 +6,8 @@
 
 #include "loom/runtime/program/jit.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "iree/base/internal/arena.h"
@@ -268,6 +270,11 @@ static void loom_runtime_jit_identity_initialize(
     loom_runtime_jit_identity_update_view(out_identity,
                                           iree_string_view_empty());
     loom_runtime_jit_identity_update_u64(out_identity, 0);
+  }
+  const char* external_hsaco_dir = getenv("LOOM_EXTERNAL_HSACO_DIR");
+  if (external_hsaco_dir && external_hsaco_dir[0]) {
+    loom_runtime_jit_identity_update_view(
+        out_identity, iree_make_cstring_view(external_hsaco_dir));
   }
 }
 
@@ -953,7 +960,8 @@ static iree_status_t loom_runtime_jit_job_allocate_stage(
   loom_runtime_jit_t* jit = job->jit;
   loom_runtime_jit_stage_t* stage = NULL;
   const iree_host_size_t executable_count =
-      job->request_count + job->reused_count;
+      job->request_count + job->reused_count +
+      (job->direct_dispatch ? 0 : job->program.entry_requirement_count);
   IREE_RETURN_IF_ERROR(iree_allocator_malloc_struct_array(
       jit->host_allocator, sizeof(*stage), executable_count,
       sizeof(*stage->executables), (void**)&stage));
@@ -973,6 +981,108 @@ static iree_status_t loom_runtime_jit_job_allocate_stage(
   (void)contiguous;
   return loom_cmd_program_parse(iree_const_byte_span_from_loomc(image),
                                 &stage->program);
+}
+
+static iree_status_t loom_runtime_jit_bind_external_entry(
+    loom_runtime_jit_job_t* job, loomc_requirement_ordinal_t req_ordinal,
+    loom_cmd_program_hal_entry_t* out_entry) {
+  const char* dir = getenv("LOOM_EXTERNAL_HSACO_DIR");
+  if (!dir || !dir[0] || !job->product) {
+    return iree_make_status(IREE_STATUS_NOT_FOUND, "no external provider");
+  }
+  loomc_cmd_entry_requirement_t req = {0};
+  if (!loomc_cmd_program_product_entry_requirement_at(job->product, req_ordinal,
+                                                      &req) ||
+      !req.symbol.size) {
+    return iree_make_status(IREE_STATUS_NOT_FOUND, "missing entry requirement");
+  }
+  for (iree_host_size_t c = 0; c < req.symbol.size; ++c) {
+    if (req.symbol.data[c] == '/' || req.symbol.data[c] == '\\' ||
+        req.symbol.data[c] == '\0') {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "invalid external kernel symbol");
+    }
+  }
+  char hsaco_path[4096];
+  const int path_len = snprintf(hsaco_path, sizeof(hsaco_path), "%s/%.*s.hsaco",
+                                dir, (int)req.symbol.size, req.symbol.data);
+  if (path_len <= 0 || (size_t)path_len >= sizeof(hsaco_path)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "external HSACO path exceeds buffer");
+  }
+  FILE* fp = fopen(hsaco_path, "rb");
+  if (!fp) {
+    return iree_make_status(IREE_STATUS_NOT_FOUND,
+                            "external HSACO not found: %s", hsaco_path);
+  }
+  if (fseek(fp, 0, SEEK_END) != 0) {
+    fclose(fp);
+    return iree_make_status(IREE_STATUS_DATA_LOSS, "fseek failed on %s",
+                            hsaco_path);
+  }
+  const long file_size = ftell(fp);
+  if (file_size <= 0) {
+    fclose(fp);
+    return iree_make_status(IREE_STATUS_DATA_LOSS, "empty external HSACO %s",
+                            hsaco_path);
+  }
+  rewind(fp);
+  uint8_t* bytes = NULL;
+  iree_status_t status = iree_allocator_malloc_uninitialized(
+      job->jit->host_allocator, (iree_host_size_t)file_size, (void**)&bytes);
+  if (!iree_status_is_ok(status)) {
+    fclose(fp);
+    return status;
+  }
+  const size_t nread = fread(bytes, 1, (size_t)file_size, fp);
+  fclose(fp);
+  if (nread != (size_t)file_size) {
+    iree_allocator_free(job->jit->host_allocator, bytes);
+    return iree_make_status(IREE_STATUS_DATA_LOSS, "short read on %s",
+                            hsaco_path);
+  }
+
+  char sym_buf[512];
+  iree_string_view_t export_name = iree_string_view_from_loomc(req.symbol);
+  char sym_path[4096];
+  const int sym_path_len =
+      snprintf(sym_path, sizeof(sym_path), "%s/%.*s.sym", dir,
+               (int)req.symbol.size, req.symbol.data);
+  if (sym_path_len > 0 && (size_t)sym_path_len < sizeof(sym_path)) {
+    FILE* sym_fp = fopen(sym_path, "r");
+    if (sym_fp) {
+      if (fgets(sym_buf, sizeof(sym_buf), sym_fp)) {
+        size_t slen = strlen(sym_buf);
+        while (slen > 0 &&
+               (sym_buf[slen - 1] == '\n' || sym_buf[slen - 1] == '\r' ||
+                sym_buf[slen - 1] == ' ' || sym_buf[slen - 1] == '\t')) {
+          sym_buf[--slen] = '\0';
+        }
+        if (slen > 0) {
+          export_name = iree_make_string_view(sym_buf, slen);
+        }
+      }
+      fclose(sym_fp);
+    }
+  }
+
+  loom_runtime_executable_t* executable = NULL;
+  status = loom_runtime_executable_cache_load_external(
+      job->jit->executables,
+      iree_make_const_byte_span(bytes, (iree_host_size_t)file_size),
+      export_name, &executable);
+  iree_allocator_free(job->jit->host_allocator, bytes);
+  if (!iree_status_is_ok(status)) {
+    return status;
+  }
+
+  job->stage->executables[job->stage->executable_count++] = executable;
+  *out_entry = (loom_cmd_program_hal_entry_t){
+      .executable = loom_runtime_executable_handle(executable),
+      .function = loom_runtime_executable_function(executable, 0),
+  };
+  iree_hal_executable_retain(out_entry->executable);
+  return iree_ok_status();
 }
 
 static iree_status_t loom_runtime_jit_job_bind(loom_runtime_jit_job_t* job) {
@@ -1001,13 +1111,21 @@ static iree_status_t loom_runtime_jit_job_bind(loom_runtime_jit_job_t* job) {
     stage->entry_count = job->program.entry_requirement_count;
     for (iree_host_size_t i = 0;
          i < stage->entry_count && iree_status_is_ok(status); ++i) {
-      stage->entries[i] =
-          job->requirements[job->program.entry_requirement_ordinals[i]];
+      const loomc_requirement_ordinal_t req_ordinal =
+          job->program.entry_requirement_ordinals[i];
+      stage->entries[i] = job->requirements[req_ordinal];
       if (!stage->entries[i].executable) {
-        status =
-            iree_make_status(IREE_STATUS_NOT_FOUND,
-                             "command @%.*s entry %zu has no source provider",
-                             (int)job->root.size, job->root.data, i);
+        status = loom_runtime_jit_bind_external_entry(
+            job, req_ordinal, &job->requirements[req_ordinal]);
+        if (iree_status_is_ok(status)) {
+          stage->entries[i] = job->requirements[req_ordinal];
+        } else if (iree_status_is_not_found(status)) {
+          iree_status_free(status);
+          status =
+              iree_make_status(IREE_STATUS_NOT_FOUND,
+                               "command @%.*s entry %zu has no source provider",
+                               (int)job->root.size, job->root.data, i);
+        }
       }
     }
   }

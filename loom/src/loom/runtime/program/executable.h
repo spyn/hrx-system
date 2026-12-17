@@ -56,6 +56,14 @@ void loom_runtime_executable_cache_load(
     loom_runtime_executable_cache_t* cache,
     loom_runtime_executable_request_t* request);
 
+// Synchronously loads (or reuses by exact image bytes) an external native
+// executable image (e.g., precompiled .hsaco) and binds a single exported
+// kernel symbol for command-program entry requirements.
+iree_status_t loom_runtime_executable_cache_load_external(
+    loom_runtime_executable_cache_t* cache, iree_const_byte_span_t data,
+    iree_string_view_t export_name,
+    loom_runtime_executable_t** out_executable);
+
 typedef struct loom_runtime_executable_cache_storage_t {
   // Distinct images retained, not the number of specialized views.
   iree_host_size_t count;

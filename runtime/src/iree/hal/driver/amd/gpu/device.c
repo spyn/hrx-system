@@ -246,6 +246,8 @@ void iree_hal_amd_gpu_device_options_initialize(
       .maximum_queue_count = 4,
       .host_numa_node = UINT32_MAX,
       .completion_spin_ns = 1000000000,
+      .completion_fast_spin_ns = 60000000,
+      .completion_recheck_us = 250,
       .code_publication_timeout_ms = 60000,
       .failure_timeout_ms = 30000,
       .queue = {.ring_byte_length = 0,
@@ -1511,8 +1513,16 @@ static iree_status_t iree_hal_amd_gpu_device_create_prepared(
             IREE_ASYNC_WAIT_FLAG_YIELD | IREE_ASYNC_WAIT_FLAG_ACTIVE)
             ? options->completion_spin_ns
             : 0;
-    status = iree_hal_amd_gpu_completion_initialize(
-        context, source_count, device->sources, completion_spin_ns, affinity,
+    const iree_duration_t completion_fast_spin_ns =
+        completion_spin_ns ? (iree_duration_t)options->completion_fast_spin_ns
+                           : 0;
+    const iree_duration_t completion_recheck_ns =
+        completion_spin_ns
+            ? (iree_duration_t)options->completion_recheck_us * 1000
+            : 0;
+    status = iree_hal_amd_gpu_completion_initialize_adaptive(
+        context, source_count, device->sources, completion_spin_ns,
+        completion_fast_spin_ns, completion_recheck_ns, affinity,
         host_allocator, &device->completion);
   }
   if (iree_status_is_ok(status)) {

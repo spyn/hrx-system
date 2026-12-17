@@ -44,6 +44,14 @@ typedef struct iree_hal_amd_gpu_device_options_t {
   // cacheable KERNEL queue progress fences can support active observation.
   // Device creation with completion_wait_flags=NONE disables this budget.
   uint32_t completion_spin_ns;
+  // Adaptive continuous PAUSE-spin cap per progress epoch in nanoseconds (zero
+  // disables capping). Defaults to 60 ms so decode/spec-verify steps retire
+  // with <100 ns latency while long prefill epochs release CPU power/thermal
+  // headroom on unified APUs.
+  uint32_t completion_fast_spin_ns;
+  // Micro-recheck timeout in microseconds while within completion_spin_ns after
+  // completion_fast_spin_ns elapses. Defaults to 250 us.
+  uint32_t completion_recheck_us;
   // Per-call synchronous code-publication budget in milliseconds. The loader
   // converts this to one absolute deadline before flushing or submitting any
   // chunks. Zero permits only an immediate checked completion observation.
